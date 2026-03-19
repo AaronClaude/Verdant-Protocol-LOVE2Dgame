@@ -1,14 +1,15 @@
--- main.lua  ·  Verdant Signal
-local B         = require("blocks")
-local World     = require("world")
-local Player    = require("player")
-local Inventory = require("inventory")
-local Particles = require("particles")
-local Sprouts   = require("sprouts")
-local GS        = require("gamestate")
-local Plants    = require("plants")
+-- main.lua  ·  Verdant Protocol
+local B         = require("src.core.blocks")
+local World     = require("src.core.world")
+local Player    = require("src.entities.player")
+local Inventory = require("src.ui.inventory")
+local Particles = require("src.fx.particles")
+local Sprouts   = require("src.entities.sprouts")
+local GS        = require("src.ui.gamestate")
+local Plants    = require("src.entities.plants")
+local Crafting  = require("src.ui.crafting")
 
-local world, player, inventory, particles, sprouts, gs, plants
+local world, player, inventory, particles, sprouts, gs, plants, crafting
 
 local ending      = false
 local endingTimer = 0
@@ -68,7 +69,7 @@ local introLine  = 1
 -- Without a custom font the game uses LÖVE's built-in font at different sizes,
 -- which already looks much cleaner than before.
 
-local titleFont   -- large, for "VERDANT SIGNAL"
+local titleFont   -- large, for "VERDANT PROTOCOL"
 local menuFont    -- medium, for button labels
 local introFont   -- for intro crawl
 local subtitleFont-- small flavour text
@@ -78,20 +79,22 @@ local normalFont  -- gameplay / HUD (unchanged)
 local function initGame(newGame)
     particles = Particles.new()
     world     = World.new(particles)
-    inventory = Inventory.new()
+    inventory = Inventory.new(particles)   -- particles passed for drop spawning
     gs        = GS.new(particles)
+    crafting  = Crafting.new(inventory, gs)
     sprouts   = Sprouts.new(world, particles, gs)
     plants    = Plants.new(world, particles, gs)
 
     world:generate()
 
-    player  = Player.new(world, inventory, particles, gs, sprouts, plants)
+    player  = Player.new(world, inventory, particles, gs, sprouts, plants, crafting)
+    inventory:setPlayer(player)            -- give inventory the player ref for drop position
     sprouts:setPlants(plants)
 
     if newGame then
         gs:addNotice("Welcome to Planet Verdis, CASS.")
         gs:addNotice("Plant a seed on dirt or grass to begin.")
-        gs:addNotice("Right-click a ripe plant to harvest its fruit!")
+        gs:addNotice("Right-click the Workbench to craft defenses.")
     end
 
     ending = false
@@ -150,7 +153,7 @@ end
 -- ── Love Callbacks ───────────────────────────────────────────────────────────
 
 function love.load()
-    love.window.setTitle("Verdant Signal")
+    love.window.setTitle("Verdant Protocol")
     love.window.setMode(800, 600, {resizable=false, vsync=true})
     love.graphics.setDefaultFilter("nearest", "nearest")
     math.randomseed(os.time())
@@ -173,6 +176,12 @@ function love.load()
     normalFont = love.graphics.getFont()
 
     GS.setFonts({
+        title  = titleFont,
+        menu   = menuFont,
+        sub    = subtitleFont,
+        normal = normalFont,
+    })
+    Crafting.setFonts({
         title  = titleFont,
         menu   = menuFont,
         sub    = subtitleFont,
@@ -597,6 +606,14 @@ function love.update(dt)
     particles:update(dt, world)
     inventory:update(dt)
     gs:update(dt)
+    if crafting then
+        local mx, my = love.mouse.getPosition()
+        crafting:update(mx, my)
+        inventory:updateHover(mx, my)
+    else
+        local mx, my = love.mouse.getPosition()
+        inventory:updateHover(mx, my)
+    end
 
     if gs.wrStage >= 6 and not ending then
         ending      = true
@@ -632,18 +649,18 @@ function love.draw()
             local ga = (0.12 / i) * (0.5 + glowPulse * 0.5)
             love.graphics.setColor(0.55, 0.25, 0.90, ga)
             love.graphics.setFont(titleFont)
-            love.graphics.printf("VERDANT SIGNAL", -i*2, titleY + i, 800, "center")
-            love.graphics.printf("VERDANT SIGNAL",  i*2, titleY + i, 800, "center")
+            love.graphics.printf("VERDANT PROTOCOL", -i*2, titleY + i, 800, "center")
+            love.graphics.printf("VERDANT PROTOCOL",  i*2, titleY + i, 800, "center")
         end
 
         -- Title main text
         love.graphics.setFont(titleFont)
         love.graphics.setColor(0.78, 0.55, 1.00)
-        love.graphics.printf("VERDANT SIGNAL", 0, titleY, 800, "center")
+        love.graphics.printf("VERDANT PROTOCOL", 0, titleY, 800, "center")
 
         -- Highlight sheen
         love.graphics.setColor(1, 1, 1, 0.12 + glowPulse * 0.08)
-        love.graphics.printf("VERDANT SIGNAL", 0, titleY, 800, "center")
+        love.graphics.printf("VERDANT PROTOCOL", 0, titleY, 800, "center")
 
         -- Subtitle
         love.graphics.setFont(subtitleFont)
@@ -740,7 +757,7 @@ function love.draw()
     drawGameBackground(player.x)
 
     local playerScreenX = 400
-    local playerScreenY = 300
+    local playerScreenY = 300 + inventory:getCameraOffset()
 
     love.graphics.push()
     love.graphics.translate(playerScreenX, playerScreenY)
@@ -762,6 +779,7 @@ function love.draw()
     inventory:draw()
     gs:drawHUD()
     gs:drawChestUI(inventory)
+    if crafting then crafting:draw() end
 
     -- ── PAUSE OVERLAY ─────────────────────────────────────────────────────────
     if gameState == STATE_PAUSED then
@@ -931,6 +949,12 @@ function love.keypressed(key)
         return
     end
 
+    -- Crafting menu
+    if crafting and crafting.open then
+        crafting:keypressed(key)
+        return
+    end
+
     -- Pause menu navigation
     if gameState == STATE_PAUSED then
         if key == "escape" then
@@ -949,13 +973,26 @@ function love.keypressed(key)
 
     -- Normal gameplay
     if key == "escape" then
+        -- close crafting first if open
+        if crafting and crafting.open then
+            crafting.open = false
+            return
+        end
         pauseSelection = 1
         pauseHover     = 0
         gameState      = STATE_PAUSED
         return
     end
 
+    -- route keys to crafting panel if open
+    if crafting and crafting.open then
+        crafting:keypressed(key)
+        return
+    end
+
     inventory:keypressed(key)
+
+    if key == "tab" then return end  -- consumed by inventory
 
     if key == "e" then
         local job = sprouts:interactNearest()
@@ -973,12 +1010,23 @@ function love.keypressed(key)
 end
 
 function love.mousepressed(x, y, button)
+    -- always let inventory handle context menu close first
+    if gameState == STATE_PLAYING and not ending then
+        if inventory.ctxOpen then
+            inventory:mousepressed(x, y, button)
+            return
+        end
+    end
+
     if button ~= 1 then
         if gameState == STATE_PLAYING and not ending then
             if gs.chestOpen then
                 gs:chestClick(x, y, inventory, sprouts, world)
                 return
             end
+            if crafting and crafting.open then return end
+            -- right-click on hotbar: open context menu
+            if inventory:mousepressed(x, y, button) then return end
             local cx = math.floor(player.x - 400 + player.w/2)
             local cy = math.floor(player.y - 300 + player.h/2)
             player:mousepressed(x + cx, y + cy, button, world, inventory, gs, sprouts)
@@ -1014,10 +1062,18 @@ function love.mousepressed(x, y, button)
 
     if ending then return end
 
+    if crafting and crafting.open then
+        crafting:mousepressed(x, y)
+        return
+    end
+
     if gs.chestOpen then
         gs:chestClick(x, y, inventory, sprouts, world)
         return
     end
+
+    -- left click on hotbar selects slot
+    if inventory:mousepressed(x, y, button) then return end
 
     local cx = math.floor(player.x - 400 + player.w/2)
     local cy = math.floor(player.y - 300 + player.h/2)
@@ -1025,10 +1081,15 @@ function love.mousepressed(x, y, button)
 end
 
 function love.mousereleased(x, y, button)
+    if inventory then inventory:mousereleased(x, y, button) end
     if gameState ~= STATE_PLAYING then return end
     if button == 1 then
         player:stopMining(world)
     end
+end
+
+function love.mousemoved(x, y)
+    if inventory then inventory:mousemoved(x, y) end
 end
 
 function love.wheelmoved(x, y)
